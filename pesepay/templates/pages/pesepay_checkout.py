@@ -3,7 +3,14 @@ from frappe import _
 
 no_cache = 1
 
+# Doctypes this app itself creates checkouts for. Other installed apps add
+# their own via the `pesepay_reference_doctypes` hook (e.g. radius_desk's
+# "Voucher Sale"), so pesepay never has to know their doctype names.
 ALLOWED_REFERENCE_DOCTYPES = ("Sales Invoice", "POS Invoice")
+
+
+def allowed_reference_doctypes() -> set[str]:
+	return set(ALLOWED_REFERENCE_DOCTYPES) | set(frappe.get_hooks("pesepay_reference_doctypes"))
 
 EXPECTED_KEYS = (
 	"amount",
@@ -65,7 +72,7 @@ def make_seamless_payment(
 	# The reference comes from a guest-accessible endpoint, so restrict it to
 	# the doctypes this app actually creates checkouts for. Anything else
 	# could be used to probe arbitrary documents.
-	if reference_doctype not in ALLOWED_REFERENCE_DOCTYPES:
+	if reference_doctype not in allowed_reference_doctypes():
 		frappe.throw(
 			_("Pesepay checkout does not support payment references of type {0}.").format(reference_doctype)
 		)

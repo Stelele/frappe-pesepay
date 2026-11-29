@@ -10,6 +10,11 @@ app_license = "mit"
 
 required_apps = ["frappe", "payments"]
 
+# Other apps may register doctypes that the guest checkout endpoint
+# (make_seamless_payment) accepts as payment references, e.g.
+#   pesepay_reference_doctypes = ["Voucher Sale"]
+# Sales Invoice and POS Invoice are always allowed.
+
 # Each item in the list will be shown as an app in the apps page
 # add_to_apps_screen = [
 # 	{
