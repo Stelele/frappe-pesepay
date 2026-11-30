@@ -33,14 +33,15 @@ class TestReferenceDoctypes(UnitTestCase):
 
 		def fake_get_hooks(hook=None, *args, **kwargs):
 			if hook == "pesepay_reference_doctypes":
-				return ["Voucher Sale"]
+				# A core doctype, so the test doesn't need radius_desk installed.
+				return ["ToDo"]
 			return real_get_hooks(hook, *args, **kwargs)
 
 		with patch.object(frappe, "get_hooks", side_effect=fake_get_hooks):
-			self.assertIn("Voucher Sale", pesepay_checkout.allowed_reference_doctypes())
+			self.assertIn("ToDo", pesepay_checkout.allowed_reference_doctypes())
 			# Past the guard, the empty amount is what stops it.
 			with self.assertRaisesRegex(frappe.ValidationError, "payment amount"):
-				pesepay_checkout.make_seamless_payment(reference_doctype="Voucher Sale", **ARGS)
+				pesepay_checkout.make_seamless_payment(reference_doctype="ToDo", **ARGS)
 
 	def test_unregistered_doctype_is_rejected(self):
 		with self.assertRaisesRegex(frappe.ValidationError, "does not support payment references"):

@@ -261,7 +261,7 @@ def submit_omari_otp(merchant_reference: str, otp: str):
 	# charge can take seconds and must not hold the lock while it runs.
 	data["otp_submitted"] = 1
 	frappe.db.set_value("Integration Request", merchant_reference, "data", frappe.as_json(data))
-	frappe.db.commit()
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit -- lock the single OTP attempt before calling Omari
 
 	from payments.utils import get_payment_gateway_controller
 
@@ -287,7 +287,7 @@ def submit_omari_otp(merchant_reference: str, otp: str):
 		# repeat after a lost reply just gets the same transaction's answer).
 		data.pop("otp_submitted", None)
 		frappe.db.set_value("Integration Request", merchant_reference, "data", frappe.as_json(data))
-		frappe.db.commit()
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- reopen OTP entry before replying
 		return {"status": "", "retry": 1, "message": _("Could not reach Omari. Please enter the code again.")}
 
 	return {
