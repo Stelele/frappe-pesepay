@@ -109,7 +109,9 @@ class TestResultCallback(IntegrationTestCase):
 	def test_terminal_unpaid_status_fails_the_request(self):
 		ir, ref = self._request()
 		with patch(CHECK, return_value=_status(ref, "CANCELLED")), patch(FULFIL) as fulfil:
-			self.assertEqual(ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY), "failed")
+			self.assertEqual(
+				ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY), "failed"
+			)
 		fulfil.assert_not_called()
 		self.assertEqual(self._status_of(ir), "Failed")
 
@@ -123,14 +125,14 @@ class TestResultCallback(IntegrationTestCase):
 		self.assertIn("paid 1.00, expected 10.00", frappe.db.get_value("Integration Request", ir, "error"))
 
 	def test_wrong_currency_is_not_fulfilled(self):
-		ir, ref = self._request()
+		_, ref = self._request()
 		with patch(CHECK, return_value=_status(ref, currency="ZiG")), patch(FULFIL) as fulfil:
 			outcome = ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY)
 		self.assertEqual(outcome, "amount_mismatch")
 		fulfil.assert_not_called()
 
 	def test_repeat_callback_settles_once(self):
-		ir, ref = self._request()
+		_, ref = self._request()
 		with patch(CHECK, return_value=_status(ref)), patch(FULFIL) as fulfil:
 			ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY)
 			self.assertEqual(ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY), "done")
@@ -143,7 +145,7 @@ class TestResultCallback(IntegrationTestCase):
 		check.assert_not_called()
 
 	def test_encrypted_envelope_is_still_accepted(self):
-		ir, ref = self._request()
+		_, ref = self._request()
 		with (
 			patch(f"{CONNECTOR}._decrypt_response", return_value={"referenceNumber": ref}),
 			patch(CHECK, return_value=_status(ref)),
