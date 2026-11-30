@@ -45,6 +45,9 @@ class TestConnectorHelpers(UnitTestCase):
 			self.assertIn("and 500.00", pc.amount_limit_error(connector, "Omari", "USD", 501))
 			# The docs say EcoCash USD starts at $1; the live API allows $0.01.
 			self.assertIsNone(pc.amount_limit_error(connector, "EcoCash", "USD", 0.5))
+			# Above $500 Pesepay collects EcoCash in parts instead of refusing.
+			self.assertIsNone(pc.amount_limit_error(connector, "EcoCash", "USD", 1200))
+			self.assertIn("at least USD 0.01", pc.amount_limit_error(connector, "EcoCash", "USD", 0.001))
 
 	def test_amount_limits_read_and_cached(self):
 		connector = pc.PesePayConnector("key", "a" * 32, use_sandbox=True)
