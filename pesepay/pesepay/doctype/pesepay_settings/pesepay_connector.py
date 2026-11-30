@@ -40,6 +40,9 @@ METHOD_CODES: dict[tuple[str, str], str] = {
 # Amount limits are read from Pesepay's payment-methods endpoint, not hard-coded:
 # Pesepay's docs lag the API (live EcoCash USD allows $0.01, the docs say $1).
 LIMITS_CACHE_SECONDS = 60 * 60
+# After a failed read, skip the check for a while instead of retrying (and
+# logging) on every payment.
+LIMITS_FAILURE_CACHE_SECONDS = 5 * 60
 
 # Omari has no approval prompt: make-payment only makes Omari text the customer
 # a 6-digit code, and the debit happens when that code is posted here. This is
@@ -364,15 +367,26 @@ class PesePayConnector:
 			methods = self._get(
 				f"v1/payment-methods/for-currency?currencyCode={urllib.parse.quote(currency, safe='')}"
 			)
-		except PesePayException:
-			return {}
+		except PesePayException as exc:
+			methods, error = None, str(exc)
+		else:
+			error = None if isinstance(methods, list) else f"unexpected reply: {str(methods)[:200]}"
 		limits = {}
 		for method in methods if isinstance(methods, list) else []:
 			code, low, high = method.get("code"), method.get("minimumAmount"), method.get("maximumAmount")
 			if code and isinstance(low, (int, float)) and isinstance(high, (int, float)) and high > 0:
 				limits[code] = (float(low), float(high))
-		if limits:
-			frappe.cache.set_value(key, limits, expires_in_sec=LIMITS_CACHE_SECONDS)
+		if not limits:
+			frappe.log_error(
+				f"Pesepay amount limits unavailable for {currency} ({self._base_url}): {error or 'no limits in reply'}. "
+				"Payments go ahead unchecked.",
+				"PesePay Amount Limits",
+			)
+		# An empty dict is cached too, so a broken endpoint is retried every few
+		# minutes rather than on every payment.
+		frappe.cache.set_value(
+			key, limits, expires_in_sec=LIMITS_CACHE_SECONDS if limits else LIMITS_FAILURE_CACHE_SECONDS
+		)
 		return limits
 
 	def charge_omari_otp(self, reference_number: str, otp: str) -> dict[str, Any]:

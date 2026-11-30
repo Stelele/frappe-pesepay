@@ -116,7 +116,11 @@ def make_seamless_payment(
 	)
 
 	pesepay_currency = settings._get_pesepay_currency(currency)
-	limit_error = amount_limit_error(connector, payment_method, pesepay_currency, float(amount))
+	try:
+		amount_value = float(amount)
+	except (TypeError, ValueError):
+		return {"success": False, "error": _("Invalid payment amount.")}
+	limit_error = amount_limit_error(connector, payment_method, pesepay_currency, amount_value)
 	if limit_error:
 		return {"success": False, "error": limit_error}
 
@@ -169,7 +173,7 @@ def make_seamless_payment(
 		result = connector.initiate_seamless_payment(
 			method=payment_method,
 			currency=pesepay_currency,
-			amount=float(amount),
+			amount=amount_value,
 			reason=title or "Payment",
 			merchant_ref=merchant_ref,
 			email=email,
@@ -278,7 +282,13 @@ def submit_omari_otp(merchant_reference: str, otp: str):
 		result = connector.charge_omari_otp(data["reference_number"], otp)
 	except PesePayException:
 		frappe.log_error(frappe.get_traceback(), "PesePay Omari OTP")
-		return {"status": "", "message": _("Could not reach Omari. Checking the payment status...")}
+		# No answer from Pesepay, so the code may never have arrived: let the
+		# customer send it again. Only a status from Pesepay locks it out (a
+		# repeat after a lost reply just gets the same transaction's answer).
+		data.pop("otp_submitted", None)
+		frappe.db.set_value("Integration Request", merchant_reference, "data", frappe.as_json(data))
+		frappe.db.commit()
+		return {"status": "", "retry": 1, "message": _("Could not reach Omari. Please enter the code again.")}
 
 	return {
 		"status": result.get("transactionStatus") or "",

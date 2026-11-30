@@ -64,9 +64,17 @@ class TestConnectorHelpers(UnitTestCase):
 	def test_unreadable_limits_let_the_payment_through(self):
 		connector = pc.PesePayConnector("key", "a" * 32, use_sandbox=True)
 		frappe.cache.delete_value(f"pesepay:limits:{connector._base_url}:USD")
-		with patch.object(connector, "_get", side_effect=pc.PesePayException("down")):
+		with (
+			patch.object(connector, "_get", side_effect=pc.PesePayException("down")) as get,
+			patch.object(frappe, "log_error") as log_error,
+		):
 			self.assertEqual(connector.amount_limits("USD"), {})
 			self.assertIsNone(pc.amount_limit_error(connector, "InnBucks", "USD", 0.5))
+		# Logged once, and the failure is remembered instead of retried per payment.
+		get.assert_called_once()
+		log_error.assert_called_once()
+		self.assertIn("down", log_error.call_args.args[0])
+		frappe.cache.delete_value(f"pesepay:limits:{connector._base_url}:USD")
 
 	def test_code_details_come_from_metadata(self):
 		# Shapes from live make-payment replies (2026-11-30).
@@ -294,6 +302,37 @@ class TestCodeMethodCheckout(IntegrationTestCase):
 					self.assertEqual(res["status"], "")
 					self.assertIn("no longer waiting", res["message"])
 		charge.assert_not_called()
+
+	def test_otp_can_be_resent_when_pesepay_is_unreachable(self):
+		name = _omari_request()
+		with patch(f"{CONNECTOR}.charge_omari_otp", side_effect=pc.PesePayException("timeout")):
+			first = pesepay_checkout.submit_omari_otp(name, "123456")
+		self.assertTrue(first["retry"])
+		data = json.loads(frappe.db.get_value("Integration Request", name, "data"))
+		self.assertNotIn("otp_submitted", data)
+		with patch(f"{CONNECTOR}.charge_omari_otp", return_value={"transactionStatus": "SUCCESS"}) as charge:
+			second = pesepay_checkout.submit_omari_otp(name, "123456")
+		charge.assert_called_once()
+		self.assertEqual(second["status"], "SUCCESS")
+
+	def test_malformed_amount_is_refused_cleanly(self):
+		frappe.response.pop("message", None)
+		with patch(f"{CONNECTOR}.initiate_seamless_payment") as initiate:
+			msg = pesepay_checkout.make_seamless_payment(
+				gateway_name=GATEWAY,
+				amount="abc",
+				currency="USD",
+				email="",
+				phone_number="0771234567",
+				customer_name="Test",
+				payment_method="EcoCash",
+				reference_doctype="Sales Invoice",
+				reference_docname="CODE-METHODS-AMOUNT",
+				title="Test",
+			)
+		initiate.assert_not_called()
+		self.assertFalse(msg["success"])
+		self.assertIn("Invalid payment amount", msg["error"])
 
 	def test_declined_code_is_reported(self):
 		name = _omari_request()
