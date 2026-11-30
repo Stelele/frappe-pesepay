@@ -1,5 +1,6 @@
 import frappe
 from frappe import _
+from frappe.rate_limiter import rate_limit
 
 no_cache = 1
 
@@ -11,6 +12,11 @@ ALLOWED_REFERENCE_DOCTYPES = ("Sales Invoice", "POS Invoice")
 
 def allowed_reference_doctypes() -> set[str]:
 	return set(ALLOWED_REFERENCE_DOCTYPES) | set(frappe.get_hooks("pesepay_reference_doctypes"))
+
+
+# Methods with no approval prompt on the phone, and the step the customer takes
+# instead (see make_seamless_payment's "next_step").
+CODE_METHODS = {"Omari": "otp", "InnBucks": "innbucks_code"}
 
 EXPECTED_KEYS = (
 	"amount",
@@ -90,14 +96,18 @@ def make_seamless_payment(
 	if not amount:
 		frappe.throw(_("Could not determine the payment amount. Please go back and try the payment again."))
 
+	from pesepay.pesepay.doctype.pesepay_settings.pesepay_connector import (
+		PesePayConnector,
+		amount_limit_error,
+		code_method_details,
+	)
+
 	controller = get_payment_gateway_controller(gateway_name)
 	settings = (
 		controller
 		if controller.doctype == "Pesepay Settings"
 		else frappe.get_doc("Pesepay Settings", controller)
 	)
-
-	from pesepay.pesepay.doctype.pesepay_settings.pesepay_connector import PesePayConnector
 
 	connector = PesePayConnector(
 		integration_key=settings.integration_key,
@@ -106,6 +116,9 @@ def make_seamless_payment(
 	)
 
 	pesepay_currency = settings._get_pesepay_currency(currency)
+	limit_error = amount_limit_error(payment_method, pesepay_currency, float(amount))
+	if limit_error:
+		return {"success": False, "error": limit_error}
 
 	# Build merchant reference
 	import time
@@ -169,6 +182,10 @@ def make_seamless_payment(
 		# Store result
 		ir_data["reference_number"] = result.get("referenceNumber")
 		ir_data["poll_url"] = str(result.get("pollUrl") or "")
+		if payment_method in CODE_METHODS:
+			# Keep Pesepay's reply: the code fields aren't in Pesepay's docs,
+			# so this is where to look if they ever change.
+			ir_data["pesepay_response"] = result
 		frappe.db.set_value(
 			"Integration Request", ir.name, "data", frappe.as_json(ir_data), update_modified=True
 		)
@@ -182,6 +199,12 @@ def make_seamless_payment(
 			"poll_url": str(result.get("pollUrl", "")) if result.get("pollUrl") else None,
 			"redirect_url": str(result.get("redirectUrl", "")) if result.get("redirectUrl") else None,
 			"status": result.get("transactionStatus", ""),
+			# What the customer does next, for methods without a phone prompt:
+			#   "otp"           Omari texted a 6-digit code; submit_omari_otp it.
+			#   "innbucks_code" show innbucks_code (and the innbucks_qr image) to
+			#                   enter in *569# or scan with the InnBucks app.
+			"next_step": CODE_METHODS.get(payment_method),
+			**(code_method_details(result) if payment_method in CODE_METHODS else {}),
 		}
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "PesePay Seamless Payment")
@@ -191,3 +214,73 @@ def make_seamless_payment(
 			"success": False,
 			"error": _("Payment processing failed. Please try again."),
 		}
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+@rate_limit(limit=10, seconds=10 * 60)
+def submit_omari_otp(merchant_reference: str, otp: str):
+	"""Post the 6-digit code Omari texted the customer; this is what debits
+	the wallet. Returns ``{"status", "message"}`` with Pesepay's transaction
+	status. Callers keep polling as usual afterwards.
+
+	Guest-callable because the web checkout is; the merchant reference is an
+	unguessable token, and each payment accepts one code: Pesepay ends the
+	transaction on a wrong code, so a second submission would only fail."""
+	otp = (otp or "").strip()
+	if not (otp.isdigit() and len(otp) == 6):
+		# Nothing was sent to Pesepay, so the customer can simply retype it.
+		return {"status": "", "retry": 1, "message": _("Enter the 6-digit code from the Omari SMS.")}
+
+	try:
+		# Don't wait on a lock: a second tab or double-tap gets an answer now
+		# instead of holding a worker.
+		row = frappe.db.get_value(
+			"Integration Request",
+			merchant_reference,
+			["status", "data", "integration_request_service"],
+			as_dict=True,
+			for_update=True,
+			wait=False,
+		)
+	except (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
+		return {"status": "", "message": _("This payment is already being processed.")}
+
+	if not row or row.integration_request_service != "Pesepay" or row.status != "Queued":
+		return {"status": "", "message": _("This payment is no longer waiting for a code.")}
+	data = frappe.parse_json(row.data) or {}
+	if data.get("payment_method") != "Omari" or not data.get("reference_number"):
+		return {"status": "", "message": _("This payment is no longer waiting for a code.")}
+	if data.get("otp_submitted"):
+		return {"status": "", "message": _("A code was already submitted for this payment.")}
+
+	# Mark before calling Pesepay, and commit to release the row lock: the
+	# charge can take seconds and must not hold the lock while it runs.
+	data["otp_submitted"] = 1
+	frappe.db.set_value("Integration Request", merchant_reference, "data", frappe.as_json(data))
+	frappe.db.commit()
+
+	from payments.utils import get_payment_gateway_controller
+
+	from pesepay.pesepay.doctype.pesepay_settings.pesepay_connector import PesePayConnector, PesePayException
+
+	controller = get_payment_gateway_controller(data.get("payment_gateway"))
+	settings = (
+		controller
+		if controller.doctype == "Pesepay Settings"
+		else frappe.get_doc("Pesepay Settings", controller)
+	)
+	connector = PesePayConnector(
+		integration_key=settings.integration_key,
+		encryption_key=settings.get_password("encryption_key", raise_exception=False) or "",
+		use_sandbox=int(settings.use_sandbox or 0),
+	)
+	try:
+		result = connector.charge_omari_otp(data["reference_number"], otp)
+	except PesePayException:
+		frappe.log_error(frappe.get_traceback(), "PesePay Omari OTP")
+		return {"status": "", "message": _("Could not reach Omari. Checking the payment status...")}
+
+	return {
+		"status": result.get("transactionStatus") or "",
+		"message": result.get("paymentProviderMessage") or result.get("transactionStatusDescription") or "",
+	}

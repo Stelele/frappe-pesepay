@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 import urllib.parse
 from typing import Any
 
@@ -35,6 +36,91 @@ METHOD_CODES: dict[tuple[str, str], str] = {
 	("Omari", "USD"): "PZW216",
 	("PayGo", "ZiG"): "PZW210",
 }
+
+# Per-method amount limits from Pesepay's payment-method pages, keyed like
+# METHOD_CODES. Pesepay rejects out-of-range amounts with a bare 400, so check
+# them first and tell the cashier/customer why.
+#   InnBucks: https://developers.pesepay.com/payment-methods/innbucks/
+#   Omari:    https://developers.pesepay.com/payment-methods/omari/
+AMOUNT_LIMITS: dict[tuple[str, str], tuple[float, float]] = {
+	("InnBucks", "USD"): (1.0, 1000.0),
+	("Omari", "USD"): (0.5, 500.0),
+}
+
+# Omari has no approval prompt: make-payment only makes Omari text the customer
+# a 6-digit code, and the debit happens when that code is posted here. This is
+# outside the payments-engine API: plain JSON, no integration key, and
+# production only (Pesepay's sandbox has no Omari).
+OMARI_CHARGE_URL = "https://api.pesepay.com/api/omari/v1/payments/charge"
+
+
+def _error_message(response) -> str:
+	"""Pesepay's reason for an HTTP error, or the start of the raw body."""
+	try:
+		body = response.json()
+	except ValueError:
+		return (response.text or "")[:200]
+	if isinstance(body, dict) and body.get("message"):
+		return str(body["message"])
+	return str(body)[:200]
+
+
+def amount_limit_error(method: str, currency: str, amount: float) -> str | None:
+	"""A customer-facing reason when *amount* is outside Pesepay's range for
+	*method*/*currency*, else None."""
+	limits = AMOUNT_LIMITS.get((method, currency))
+	if not limits:
+		return None
+	low, high = limits
+	if amount < low:
+		return f"{method} payments start at {currency} {low:.2f}."
+	if amount > high:
+		return f"{method} payments are limited to {currency} {high:.2f}."
+	return None
+
+
+def code_method_details(result: dict[str, Any]) -> dict[str, str | None]:
+	"""What the customer needs from Pesepay's make-payment reply for methods
+	without a phone prompt, read from ``transactionMetadata`` (seen on a live
+	payment; Pesepay's docs don't name these fields):
+
+	- InnBucks: ``code`` is the 9-digit short code to enter in *569# or the
+	  app; ``qrCode`` is a base64 PNG of the same, for the app to scan.
+	- Omari: ``otpReference`` is the reference Omari's SMS quotes (e.g. LK1V),
+	  so the customer can tell which code to type."""
+	metadata = result.get("transactionMetadata") or {}
+	if not isinstance(metadata, dict):
+		metadata = {}
+
+	def text(key):
+		value = metadata.get(key)
+		return str(value).strip() or None if value is not None else None
+
+	qr = text("qrCode")
+	if qr and not _BASE64_RE.fullmatch(qr):
+		qr = None  # only ever rendered as a data: URL, so accept base64 only
+	return {"innbucks_code": text("code"), "innbucks_qr": qr, "otp_reference": text("otpReference")}
+
+
+_BASE64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+
+def to_msisdn(phone: str) -> str:
+	"""Zimbabwe number in the international form Omari requires (2637XXXXXXXX).
+
+	Omari rejects the local form (0771234567). Accepts 0771234567,
+	771234567, +263 77 123 4567 and 00263771234567; anything else is returned as
+	bare digits for Pesepay to judge."""
+	digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+	if digits.startswith("00263"):
+		digits = digits[2:]
+	if digits.startswith("263"):
+		return digits
+	if digits.startswith("0") and len(digits) == 10:
+		return "263" + digits[1:]
+	if len(digits) == 9 and digits.startswith("7"):
+		return "263" + digits
+	return digits
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +271,7 @@ class PesePayConnector:
 		self._encryption_key = encryption_key
 		self._crypto = _AesCbcPayloadCrypto(encryption_key)
 		self._base_url = self.SANDBOX_BASE_URL if use_sandbox else self.PROD_BASE_URL
+		self._use_sandbox = bool(use_sandbox)
 		self._timeout = timeout
 
 	# ── public API methods ────────────────────────────────────────────────
@@ -226,6 +313,8 @@ class PesePayConnector:
 	) -> dict[str, Any]:
 		"""POST ``v2/payments/make-payment`` — seamless / inline payment."""
 		method_code = self._resolve_method_code(method, currency)
+		if method == "Omari":
+			phone = to_msisdn(phone)
 
 		fields: dict[str, Any] = {}
 		if card_details:
@@ -264,6 +353,33 @@ class PesePayConnector:
 		payload = self._encrypt(payment)
 		raw = self._post("v2/payments/make-payment", payload)
 		return self._decrypt_response(raw)
+
+	def charge_omari_otp(self, reference_number: str, otp: str) -> dict[str, Any]:
+		"""POST the customer's Omari SMS code; this is what debits the wallet.
+
+		Returns Pesepay's JSON (``transactionStatus`` is ``SUCCESS`` when paid).
+		A wrong code ends the transaction (DECLINED / AUTHORIZATION_FAILED), so
+		the caller must start a new payment rather than retry."""
+		if self._use_sandbox:
+			raise PesePayException("Omari is not available in the Pesepay sandbox.")
+		try:
+			response = get_request_session().post(
+				OMARI_CHARGE_URL,
+				json={"otp": otp, "referenceNumber": reference_number},
+				headers={"Content-Type": "application/json"},
+				timeout=self._timeout,
+			)
+		except Exception as exc:
+			raise PesePayException(f"Omari charge failed: {exc}") from exc
+		try:
+			data = response.json()
+		except ValueError:
+			data = None
+		# A declined code can come back as a 4xx with a JSON body; that body is
+		# the answer. Only a reply we can't read is an error.
+		if not isinstance(data, dict):
+			raise PesePayException(f"Omari charge failed: HTTP {response.status_code}")
+		return data
 
 	def check_payment_status(self, reference_number: str) -> dict[str, Any]:
 		"""GET ``v1/payments/check-payment`` by reference number."""
@@ -324,11 +440,18 @@ class PesePayConnector:
 				data=json.dumps(data, separators=(",", ":"), default=str),
 				timeout=self._timeout,
 			)
-			response.raise_for_status()
+			if response.status_code >= 400:
+				# Pesepay explains rejections in a JSON "message" (e.g. "Payment
+				# method record was not found for the given code"); keep it.
+				raise PesePayException(
+					f"POST {url} failed: HTTP {response.status_code}: {_error_message(response)}"
+				)
 			content_type = response.headers.get("content-type", "")
 			if content_type.startswith("application/") and content_type.split(";")[0].endswith("json"):
 				return response.json()
 			return {}
+		except PesePayException:
+			raise
 		except Exception as exc:
 			raise PesePayException(f"POST {url} failed: {exc}") from exc
 
