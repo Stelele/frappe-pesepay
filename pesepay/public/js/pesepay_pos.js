@@ -23,10 +23,6 @@ frappe.provide("pesepay.pos");
 		"REVERSED",
 	];
 
-	// Pesepay's minimum per method (USD). Mirrors AMOUNT_LIMITS in the
-	// connector; the server re-checks.
-	const METHOD_MINIMUMS = { InnBucks: 1, Omari: 0.5 };
-
 	const METHOD_BY_MODE_NAME = {
 		ecocash: "EcoCash",
 		innbucks: "InnBucks",
@@ -229,7 +225,6 @@ frappe.provide("pesepay.pos");
 
 		dlg.pesepay_resume = !!resume.merchant_reference;
 		dlg.pesepay_selected_method = method;
-		dlg.pesepay_amount = flt(st.amount);
 		state.active_dialog = dlg;
 		dlg.onhide = () => {
 			state.active_dialog = null;
@@ -286,21 +281,7 @@ frappe.provide("pesepay.pos");
 			return;
 		}
 		const phone = (dlg.get_value("phone_number") || "").trim();
-		const method = dlg.pesepay_selected_method;
-		const minimum = METHOD_MINIMUMS[method] || 0;
-		const below_minimum = dlg.pesepay_amount < minimum;
-		if (below_minimum) {
-			set_status(
-				dlg,
-				`<span class="text-danger">${escape_html(
-					__("{0} payments start at {1}.", [method, format_currency(minimum, "USD")])
-				)}</span>`
-			);
-		} else if (dlg.pesepay_min_warning) {
-			set_status(dlg, "");
-		}
-		dlg.pesepay_min_warning = below_minimum;
-		btn.prop("disabled", !(method && phone) || below_minimum);
+		btn.prop("disabled", !(dlg.pesepay_selected_method && phone));
 	}
 
 	function guess_method(frm, st) {

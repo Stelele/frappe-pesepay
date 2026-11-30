@@ -37,15 +37,9 @@ METHOD_CODES: dict[tuple[str, str], str] = {
 	("PayGo", "ZiG"): "PZW210",
 }
 
-# Per-method amount limits from Pesepay's payment-method pages, keyed like
-# METHOD_CODES. Pesepay rejects out-of-range amounts with a bare 400, so check
-# them first and tell the cashier/customer why.
-#   InnBucks: https://developers.pesepay.com/payment-methods/innbucks/
-#   Omari:    https://developers.pesepay.com/payment-methods/omari/
-AMOUNT_LIMITS: dict[tuple[str, str], tuple[float, float]] = {
-	("InnBucks", "USD"): (1.0, 1000.0),
-	("Omari", "USD"): (0.5, 500.0),
-}
+# Amount limits are read from Pesepay's payment-methods endpoint, not hard-coded:
+# Pesepay's docs lag the API (live EcoCash USD allows $0.01, the docs say $1).
+LIMITS_CACHE_SECONDS = 60 * 60
 
 # Omari has no approval prompt: make-payment only makes Omari text the customer
 # a 6-digit code, and the debit happens when that code is posted here. This is
@@ -65,17 +59,22 @@ def _error_message(response) -> str:
 	return str(body)[:200]
 
 
-def amount_limit_error(method: str, currency: str, amount: float) -> str | None:
-	"""A customer-facing reason when *amount* is outside Pesepay's range for
-	*method*/*currency*, else None."""
-	limits = AMOUNT_LIMITS.get((method, currency))
+def amount_limit_error(
+	connector: "PesePayConnector", method: str, currency: str, amount: float
+) -> str | None:
+	"""A customer-facing reason when *amount* is outside Pesepay's current range
+	for *method*/*currency*, else None. If the limits can't be read, None:
+	Pesepay remains the judge."""
+	try:
+		code = connector._resolve_method_code(method, currency)
+	except PesePayException:
+		return None
+	limits = connector.amount_limits(currency).get(code)
 	if not limits:
 		return None
 	low, high = limits
-	if amount < low:
-		return f"{method} payments start at {currency} {low:.2f}."
-	if amount > high:
-		return f"{method} payments are limited to {currency} {high:.2f}."
+	if amount < low or amount > high:
+		return f"{method} payments must be between {currency} {low:.2f} and {high:.2f}."
 	return None
 
 
@@ -353,6 +352,28 @@ class PesePayConnector:
 		payload = self._encrypt(payment)
 		raw = self._post("v2/payments/make-payment", payload)
 		return self._decrypt_response(raw)
+
+	def amount_limits(self, currency: str) -> dict[str, tuple[float, float]]:
+		"""``{method_code: (minimum, maximum)}`` for *currency*, from Pesepay's
+		payment-methods endpoint, cached for an hour. Empty if it can't be read."""
+		key = f"pesepay:limits:{self._base_url}:{currency}"
+		cached = frappe.cache.get_value(key)
+		if cached is not None:
+			return {code: tuple(pair) for code, pair in cached.items()}
+		try:
+			methods = self._get(
+				f"v1/payment-methods/for-currency?currencyCode={urllib.parse.quote(currency, safe='')}"
+			)
+		except PesePayException:
+			return {}
+		limits = {}
+		for method in methods if isinstance(methods, list) else []:
+			code, low, high = method.get("code"), method.get("minimumAmount"), method.get("maximumAmount")
+			if code and isinstance(low, (int, float)) and isinstance(high, (int, float)) and high > 0:
+				limits[code] = (float(low), float(high))
+		if limits:
+			frappe.cache.set_value(key, limits, expires_in_sec=LIMITS_CACHE_SECONDS)
+		return limits
 
 	def charge_omari_otp(self, reference_number: str, otp: str) -> dict[str, Any]:
 		"""POST the customer's Omari SMS code; this is what debits the wallet.

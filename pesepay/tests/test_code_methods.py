@@ -23,6 +23,9 @@ CONNECTOR = "pesepay.pesepay.doctype.pesepay_settings.pesepay_connector.PesePayC
 # Test payments reference this user so their Integration Requests are easy to
 # clean up (the guard tests assert none reference Administrator).
 REFERENCE_USER = "Guest"
+LIMITS = f"{CONNECTOR}.amount_limits"
+# From GET v1/payment-methods/for-currency?currencyCode=USD on 2026-11-30.
+LIVE_USD_LIMITS = {"PZW211": (0.01, 500.0), "PZW212": (1.0, 1000.0), "PZW216": (0.5, 500.0)}
 
 
 class TestConnectorHelpers(UnitTestCase):
@@ -31,12 +34,39 @@ class TestConnectorHelpers(UnitTestCase):
 			with self.subTest(raw=raw):
 				self.assertEqual(pc.to_msisdn(raw), "263771234567")
 
-	def test_amount_limits(self):
-		self.assertIn("start at USD 1.00", pc.amount_limit_error("InnBucks", "USD", 0.5))
-		self.assertIsNone(pc.amount_limit_error("InnBucks", "USD", 1))
-		self.assertIsNone(pc.amount_limit_error("Omari", "USD", 0.5))
-		self.assertIn("limited to USD 500.00", pc.amount_limit_error("Omari", "USD", 501))
-		self.assertIsNone(pc.amount_limit_error("EcoCash", "USD", 0.1))
+	def test_amount_limits_come_from_the_api(self):
+		connector = pc.PesePayConnector("key", "a" * 32, use_sandbox=True)
+		with patch.object(connector, "amount_limits", return_value=LIVE_USD_LIMITS):
+			self.assertIn(
+				"between USD 1.00 and 1000.00", pc.amount_limit_error(connector, "InnBucks", "USD", 0.5)
+			)
+			self.assertIsNone(pc.amount_limit_error(connector, "InnBucks", "USD", 1))
+			self.assertIsNone(pc.amount_limit_error(connector, "Omari", "USD", 0.5))
+			self.assertIn("and 500.00", pc.amount_limit_error(connector, "Omari", "USD", 501))
+			# The docs say EcoCash USD starts at $1; the live API allows $0.01.
+			self.assertIsNone(pc.amount_limit_error(connector, "EcoCash", "USD", 0.5))
+
+	def test_amount_limits_read_and_cached(self):
+		connector = pc.PesePayConnector("key", "a" * 32, use_sandbox=True)
+		frappe.cache.delete_value(f"pesepay:limits:{connector._base_url}:USD")
+		methods = [
+			{"code": "PZW211", "minimumAmount": 0.01, "maximumAmount": 500.0},
+			{"code": "PZW212", "minimumAmount": 1.0, "maximumAmount": 1000.0},
+		]
+		with patch.object(connector, "_get", return_value=methods) as get:
+			first = connector.amount_limits("USD")
+			second = connector.amount_limits("USD")
+		self.assertEqual(first, {"PZW211": (0.01, 500.0), "PZW212": (1.0, 1000.0)})
+		self.assertEqual(second, first)
+		get.assert_called_once()
+		frappe.cache.delete_value(f"pesepay:limits:{connector._base_url}:USD")
+
+	def test_unreadable_limits_let_the_payment_through(self):
+		connector = pc.PesePayConnector("key", "a" * 32, use_sandbox=True)
+		frappe.cache.delete_value(f"pesepay:limits:{connector._base_url}:USD")
+		with patch.object(connector, "_get", side_effect=pc.PesePayException("down")):
+			self.assertEqual(connector.amount_limits("USD"), {})
+			self.assertIsNone(pc.amount_limit_error(connector, "InnBucks", "USD", 0.5))
 
 	def test_code_details_come_from_metadata(self):
 		# Shapes from live make-payment replies (2026-11-30).
@@ -124,6 +154,7 @@ def _pay(method, amount, reply):
 	# one that always exists instead of building an invoice.
 	with (
 		patch(f"{CONNECTOR}.initiate_seamless_payment", return_value=reply),
+		patch(LIMITS, return_value=LIVE_USD_LIMITS),
 		patch.object(pesepay_checkout, "allowed_reference_doctypes", return_value={"User"}),
 	):
 		pesepay_checkout.make_seamless_payment(
@@ -206,7 +237,10 @@ class TestCodeMethodCheckout(IntegrationTestCase):
 
 	def test_innbucks_below_minimum_never_reaches_pesepay(self):
 		frappe.response.pop("message", None)
-		with patch(f"{CONNECTOR}.initiate_seamless_payment") as initiate:
+		with (
+			patch(f"{CONNECTOR}.initiate_seamless_payment") as initiate,
+			patch(LIMITS, return_value=LIVE_USD_LIMITS),
+		):
 			msg = pesepay_checkout.make_seamless_payment(
 				gateway_name=GATEWAY,
 				amount="0.5",

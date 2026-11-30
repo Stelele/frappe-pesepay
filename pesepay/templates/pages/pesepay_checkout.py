@@ -116,7 +116,7 @@ def make_seamless_payment(
 	)
 
 	pesepay_currency = settings._get_pesepay_currency(currency)
-	limit_error = amount_limit_error(payment_method, pesepay_currency, float(amount))
+	limit_error = amount_limit_error(connector, payment_method, pesepay_currency, float(amount))
 	if limit_error:
 		return {"success": False, "error": limit_error}
 
