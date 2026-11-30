@@ -371,6 +371,20 @@ frappe.provide("pesepay.pos");
 					confirm_and_submit(frm, dlg, msg.merchant_reference);
 					return;
 				}
+				if (msg.next_step === "otp") {
+					ask_for_omari_code(frm, st, dlg, msg);
+					return;
+				}
+				if (msg.next_step === "innbucks_code") {
+					poll_payment(
+						frm,
+						st,
+						dlg,
+						msg,
+						innbucks_instructions(msg.innbucks_code, msg.innbucks_qr)
+					);
+					return;
+				}
 				poll_payment(frm, st, dlg, msg);
 			})
 			.catch(() => {
@@ -382,6 +396,109 @@ frappe.provide("pesepay.pos");
 					)}</span>`
 				);
 			});
+	}
+
+	// ---------------------------------------------------------------------
+	// Methods without a phone prompt
+	// ---------------------------------------------------------------------
+
+	function innbucks_instructions(code, qr) {
+		if (!code) {
+			return __(
+				"Ask the customer to open InnBucks (app or *569#) and approve the pending payment."
+			);
+		}
+		// qr is a base64 PNG from Pesepay (validated server-side as base64).
+		const qr_html = qr
+			? `<img src="data:image/png;base64,${qr}" alt="${__(
+					"InnBucks QR code"
+			  )}" style="width: 180px; height: 180px; margin: 4px auto; display: block;">
+				<div>${__("or dial *569#, choose Pay, and enter:")}</div>`
+			: `<div>${__("Dial *569# (or open the InnBucks app), choose Pay, and enter:")}</div>`;
+		return `<div class="text-center">
+				${qr ? `<div>${__("Ask the customer to scan this with the InnBucks app")}</div>` : ""}
+				${qr_html}
+				<div class="pesepay-innbucks-code" style="font-size: 2rem; font-weight: 700; letter-spacing: 0.15em; margin: 8px 0;">${escape_html(
+					code
+				)}</div>
+			</div>`;
+	}
+
+	function ask_for_omari_code(frm, st, dlg, msg) {
+		// Omari has no approval prompt: it texts the customer a 6-digit code,
+		// and the money only moves once that code is submitted.
+		set_busy(dlg, false, __("Submit Code"));
+		set_status(
+			dlg,
+			`<div>${__(
+				"Omari has sent a 6-digit code by SMS to the customer's phone. Enter it here:"
+			)}${
+				msg.otp_reference
+					? ` <span class="text-muted">(${escape_html(
+							__("SMS reference {0}", [msg.otp_reference])
+					  )})</span>`
+					: ""
+			}</div>
+			<input type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+				class="form-control mt-2 pesepay-omari-otp" placeholder="123456">
+			<div class="text-muted mt-1">${__(
+				"A wrong code cancels the payment, and you'll need to start again."
+			)}</div>`
+		);
+		const $otp = dlg.fields_dict.status_html.$wrapper.find(".pesepay-omari-otp");
+		$otp.trigger("focus");
+		dlg.set_primary_action(__("Submit Code"), () => {
+			const otp = String($otp.val() || "").trim();
+			if (!/^\d{6}$/.test(otp)) {
+				frappe.show_alert({ message: __("Enter the 6-digit code."), indicator: "orange" });
+				return;
+			}
+			set_busy(dlg, true, __("Submitting..."));
+			frappe
+				.call({
+					method: "pesepay.templates.pages.pesepay_checkout.submit_omari_otp",
+					args: { merchant_reference: msg.merchant_reference, otp: otp },
+				})
+				.then((r) => {
+					const res = r.message || {};
+					if (res.status === "SUCCESS") {
+						confirm_and_submit(frm, dlg, msg.merchant_reference);
+					} else if (TERMINAL_NOT_PAID_STATUSES.includes(res.status)) {
+						end_dead_payment(frm, st, dlg, msg.merchant_reference, res.message);
+					} else if (res.retry) {
+						set_busy(dlg, false, __("Submit Code"));
+						frappe.show_alert({ message: res.message, indicator: "orange" });
+					} else {
+						poll_payment(frm, st, dlg, msg, escape_html(res.message || ""));
+					}
+				})
+				.catch(() => poll_payment(frm, st, dlg, msg));
+		});
+	}
+
+	function end_dead_payment(frm, st, dlg, ir_name, description) {
+		// The customer cancelled/declined/timed out etc. Release the dead
+		// request so the next attempt starts a fresh payment instead of
+		// resuming one that will never complete.
+		frappe
+			.call({
+				method: "pesepay.overrides.invoice.abandon_pesepay_payment",
+				args: { ir_name: ir_name },
+			})
+			.catch(() =>
+				frappe.show_alert({
+					message: __("Could not reset the pending payment."),
+					indicator: "orange",
+				})
+			);
+		set_busy(dlg, false);
+		reset_to_pay_now(frm, st, dlg);
+		set_status(
+			dlg,
+			`<span class="text-danger">${escape_html(
+				description || __("Payment was cancelled or declined. Press Pay Now to try again.")
+			)}</span>`
+		);
 	}
 
 	function resume_polling(frm, st, dlg, resume) {
@@ -405,7 +522,7 @@ frappe.provide("pesepay.pos");
 	// Polling + finalize through ERPNext's own submit
 	// ---------------------------------------------------------------------
 
-	function poll_payment(frm, st, dlg, msg) {
+	function poll_payment(frm, st, dlg, msg, waiting_html) {
 		const ir_name = msg.merchant_reference || st.pending_ir || null;
 		const poll_url = msg.poll_url || st.poll_url;
 		const reference_number =
@@ -415,7 +532,11 @@ frappe.provide("pesepay.pos");
 		const max_attempts = 60;
 		let attempts = 0;
 
-		set_status(dlg, __("Waiting for the customer to approve the payment on their phone..."));
+		set_busy(dlg, true);
+		set_status(
+			dlg,
+			waiting_html || __("Waiting for the customer to approve the payment on their phone...")
+		);
 
 		function tick() {
 			attempts += 1;
@@ -435,31 +556,7 @@ frappe.provide("pesepay.pos");
 					if (status === "SUCCESS") {
 						confirm_and_submit(frm, dlg, ir_name);
 					} else if (TERMINAL_NOT_PAID_STATUSES.includes(status)) {
-						// The customer cancelled/declined/timed out etc. Release the
-						// dead request so the next attempt starts a fresh payment
-						// instead of resuming one that will never complete.
-						frappe
-							.call({
-								method: "pesepay.overrides.invoice.abandon_pesepay_payment",
-								args: { ir_name: ir_name },
-							})
-							.catch(() =>
-								frappe.show_alert({
-									message: __("Could not reset the pending payment."),
-									indicator: "orange",
-								})
-							);
-						set_busy(dlg, false);
-						reset_to_pay_now(frm, st, dlg);
-						set_status(
-							dlg,
-							`<span class="text-danger">${escape_html(
-								res.transactionStatusDescription ||
-									__(
-										"Payment was cancelled or declined. Press Pay Now to try again."
-									)
-							)}</span>`
-						);
+						end_dead_payment(frm, st, dlg, ir_name, res.transactionStatusDescription);
 					} else if (attempts < max_attempts) {
 						setTimeout(tick, 3000);
 					} else {

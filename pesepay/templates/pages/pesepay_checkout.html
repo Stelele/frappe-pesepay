@@ -82,6 +82,25 @@
 		<h4>{{ _("Processing Payment...") }}</h4>
 		<p id="processing-message">{{ _("Please check your phone for a payment prompt.") }}</p>
 	</div>
+
+	<div id="innbucks-step" style="display: none; text-align: center; padding: 20px 0;">
+		<img id="innbucks-qr" alt="{{ _('InnBucks QR code') }}" style="display: none; width: 200px; height: 200px; margin: 0 auto 8px;">
+		<p>{{ _("Scan the QR code with the InnBucks app, or dial *569#, choose Pay, and enter this code:") }}</p>
+		<div id="innbucks-code" style="font-size: 2rem; font-weight: 700; letter-spacing: 0.15em; margin: 8px 0;"></div>
+		<p class="text-muted small">{{ _("Keep this page open. It will update once you've paid.") }}</p>
+	</div>
+
+	<form id="omari-step" style="display: none; padding: 20px 0;">
+		<p>{{ _("Omari has sent a 6-digit code by SMS to your phone. Enter it below to pay.") }}
+			<span id="omari-reference" class="text-muted"></span></p>
+		<div class="form-group">
+			<input type="text" class="form-control" id="omari-otp" inputmode="numeric" maxlength="6"
+				autocomplete="one-time-code" placeholder="123456" required>
+		</div>
+		<p class="text-muted small">{{ _("A wrong code cancels the payment, and you'll need to start again.") }}</p>
+		<button type="submit" class="btn btn-primary btn-block" id="omari-submit">{{ _("Pay") }}</button>
+		<div id="omari-error" class="alert alert-danger" style="display: none; margin-top: 15px;"></div>
+	</form>
 </div>
 
 <style>
