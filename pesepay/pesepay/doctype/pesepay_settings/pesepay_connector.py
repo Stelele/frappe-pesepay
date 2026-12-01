@@ -62,12 +62,20 @@ def _error_message(response) -> str:
 	return str(body)[:200]
 
 
+# Methods Pesepay collects in several parts above their ceiling, rather than refusing.
+SPLIT_ABOVE_LIMIT_METHODS = ("EcoCash",)
+
+
 def amount_limit_error(
 	connector: "PesePayConnector", method: str, currency: str, amount: float
 ) -> str | None:
 	"""A customer-facing reason when *amount* is outside Pesepay's current range
 	for *method*/*currency*, else None. If the limits can't be read, None:
-	Pesepay remains the judge."""
+	Pesepay remains the judge.
+
+	EcoCash has no upper bound here: above its per-transaction ceiling Pesepay
+	collects the payment in several parts, one PIN prompt each.
+	https://developers.pesepay.com/payment-methods/ecocash/#payments-above-the-limit"""
 	try:
 		code = connector._resolve_method_code(method, currency)
 	except PesePayException:
@@ -76,6 +84,10 @@ def amount_limit_error(
 	if not limits:
 		return None
 	low, high = limits
+	if method in SPLIT_ABOVE_LIMIT_METHODS:
+		if amount < low:
+			return f"{method} payments must be at least {currency} {low:.2f}."
+		return None
 	if amount < low or amount > high:
 		return f"{method} payments must be between {currency} {low:.2f} and {high:.2f}."
 	return None
