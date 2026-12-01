@@ -290,6 +290,18 @@ class PesepaySettings(Document):
 # ── MODULE-LEVEL FUNCTIONS (whitelisted / scheduler) ──────────────────
 
 
+CALLBACK_PATH = "/api/method/pesepay.pesepay.doctype.pesepay_settings.pesepay_settings.callback"
+
+
+def callback_url(gateway_name):
+	"""The result URL Pesepay posts to. The gateway name is query-encoded:
+	names with spaces (e.g. "Pesepay-Main Shop") otherwise make an invalid
+	URL that Pesepay never calls."""
+	from urllib.parse import urlencode
+
+	return get_url(f"{CALLBACK_PATH}?{urlencode({'gateway': gateway_name})}")
+
+
 @frappe.whitelist(allow_guest=True)  # nosemgrep: guest-whitelisted-method
 def callback(**kwargs):
 	"""Webhook endpoint for PesePay's result callback.

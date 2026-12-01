@@ -3,6 +3,8 @@ from frappe import _
 from frappe.integrations.utils import create_request_log
 from frappe.utils import get_url
 
+from pesepay.pesepay.doctype.pesepay_settings.pesepay_settings import callback_url
+
 no_cache = 1
 
 
@@ -46,10 +48,7 @@ def get_context(context):
 	pesepay_currency = settings._get_pesepay_currency(ir_data.get("currency", "USD"))
 
 	# Build callback URL
-	result_url = frappe.utils.get_url(
-		f"/api/method/pesepay.pesepay.doctype.pesepay_settings.pesepay_settings.callback"
-		f"?gateway={gateway_name}"
-	)
+	result_url = callback_url(gateway_name)
 	return_url = ir_data.get("redirect_to") or frappe.utils.get_url(
 		f"/payment-success?doctype={ir_data.get('reference_doctype')}&docname={ir_data.get('reference_docname')}"
 	)

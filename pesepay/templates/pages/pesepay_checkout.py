@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.rate_limiter import rate_limit
 
+from pesepay.pesepay.doctype.pesepay_settings.pesepay_settings import callback_url
+
 no_cache = 1
 
 # Doctypes this app itself creates checkouts for. Other installed apps add
@@ -131,10 +133,7 @@ def make_seamless_payment(
 	merchant_ref = f"PES-{int(time.time() * 1000)}-{uuid.uuid4().hex[:12].upper()}"
 
 	# Build result URL
-	result_url = frappe.utils.get_url(
-		f"/api/method/pesepay.pesepay.doctype.pesepay_settings.pesepay_settings.callback"
-		f"?gateway={gateway_name}"
-	)
+	result_url = callback_url(gateway_name)
 
 	card_details = None
 	if payment_method in ("Visa", "MasterCard", "Zimswitch") and card_number:

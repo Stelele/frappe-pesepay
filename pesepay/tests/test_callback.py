@@ -161,3 +161,11 @@ class TestResultCallback(IntegrationTestCase):
 			ps.poll_pending_payments()
 		fulfil.assert_not_called()
 		self.assertEqual(self._status_of(ir), "Failed")
+
+
+class TestCallbackUrl(IntegrationTestCase):
+	def test_gateway_name_is_query_encoded(self):
+		# Pesepay never calls a result URL with a raw space in it (seen live).
+		url = ps.callback_url("Pesepay-Main Shop & Co")
+		self.assertTrue(url.endswith(f"{ps.CALLBACK_PATH}?gateway=Pesepay-Main+Shop+%26+Co"), url)
+		self.assertNotIn(" ", url)
