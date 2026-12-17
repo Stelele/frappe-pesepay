@@ -513,6 +513,9 @@ def settle_from_status(ir_name, settings, reference_number, result):
 	)
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit -- the payment is recorded before fulfilment runs
 	_process_payment_success(frappe.get_doc("Integration Request", ir_name), settings, reference_number)
+	# Fulfilment may have done things a rollback can't undo (e.g. created a WiFi
+	# voucher), so save it before the poller moves on: its next request may roll back.
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit -- one payment's fulfilment must not depend on the next
 	return "completed"
 
 
