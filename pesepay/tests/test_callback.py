@@ -235,6 +235,34 @@ class TestResultCallback(IntegrationTestCase):
 			ps.poll_pending_payments()
 		self.assertEqual([c.args[0] for c in check.call_args_list], [new_ref, old_ref])
 
+	def test_fulfilment_survives_a_rollback_on_the_next_request(self):
+		"""The poller rolls back when the next request is locked; that must not
+		undo the payment it just fulfilled."""
+		paid, _ = self._request()
+		locked, _ = self._request()
+		rows = [self._row(paid), self._row(locked)]
+		real_set_value = frappe.db.set_value
+
+		def set_value(doctype, name, *args, **kwargs):
+			if name == locked:
+				raise frappe.QueryTimeoutError
+			return real_set_value(doctype, name, *args, **kwargs)
+
+		def fulfil(request, *_args):
+			real_set_value("Integration Request", request.name, "request_description", "fulfilled")
+
+		with (
+			patch.object(ps, "_requests_to_poll", return_value=rows),
+			patch(CHECK, side_effect=lambda ref: _status(ref)),
+			patch(FULFIL, side_effect=fulfil),
+			patch.object(frappe.db, "set_value", side_effect=set_value),
+		):
+			ps.poll_pending_payments()
+		self.assertEqual(frappe.db.get_value("Integration Request", paid, "request_description"), "fulfilled")
+
+	def _row(self, ir):
+		return frappe.db.get_value("Integration Request", ir, ["name", "data"], as_dict=True)
+
 	def test_unsent_request_does_not_take_a_slot(self):
 		ir, _ = self._request()
 		frappe.db.set_value("Integration Request", ir, "data", json.dumps({"payment_gateway": GATEWAY}))
