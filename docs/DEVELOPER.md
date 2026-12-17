@@ -165,7 +165,8 @@ def poll_pending_payments():
 ## Scheduler
 
 - **`pesepay.pesepay.doctype.pesepay_settings.pesepay_settings.poll_pending_payments`** (full path) runs every scheduler tick (240 s by default, configurable via `scheduler_tick_interval`; registered under `scheduler_events.all` in `hooks.py`).
-- Polls Integration Requests in **Queued** status older than 60 seconds, up to 10 per run.
+- Polls Integration Requests in **Queued** status older than 60 seconds, up to 10 per run: the 5 newest, then whichever were checked longest ago (`modified` is bumped on every check).
+- Stores Pesepay's final response in the request's `output`, and the reason for a failure in `error`.
 - Calls `connector.check_payment_status()` to check status.
 - On **SUCCESS**: marks IR as **Completed** and calls `_process_payment_success()`.
 - On **FAILED**: marks IR as **Failed**.

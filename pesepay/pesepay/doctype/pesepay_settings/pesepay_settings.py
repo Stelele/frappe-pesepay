@@ -445,12 +445,21 @@ def _amount_mismatch(ir_data, settings, result):
 	return None
 
 
+def _not_paid_reason(result):
+	"""Short reason for the Integration Request's error field, e.g.
+	``INSUFFICIENT_FUNDS: <Pesepay's description>``."""
+	status = result.get("transactionStatus") or ""
+	description = str(result.get("transactionStatusDescription") or "").strip()
+	return f"{status}: {description}" if description else status
+
+
 def settle_from_status(ir_name, settings, reference_number, result):
 	"""Apply a Check Payment Status *result* to the Integration Request, once.
 
 	Shared by the callback and the poller so a payment settles the same way
 	whichever finds it first. The IR row is locked so the two can't both
-	settle it."""
+	settle it. Pesepay's reply is kept in ``output``, and the reason a payment
+	wasn't paid in ``error``."""
 	from pesepay.overrides.invoice import TERMINAL_NOT_PAID_STATUSES
 
 	status = result.get("transactionStatus")
@@ -467,18 +476,25 @@ def settle_from_status(ir_name, settings, reference_number, result):
 	except (json.JSONDecodeError, TypeError):
 		ir_data = {}
 
+	output = frappe.as_json(result)
 	if status != "SUCCESS":
-		frappe.db.set_value("Integration Request", ir_name, "status", "Failed", update_modified=True)
+		frappe.db.set_value(
+			"Integration Request",
+			ir_name,
+			{"status": "Failed", "output": output, "error": _not_paid_reason(result)},
+			update_modified=True,
+		)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- release the row lock before replying
 		return "failed"
 
 	mismatch = _amount_mismatch(ir_data, settings, result)
 	if mismatch:
 		# Money may have moved, so this needs a person, not a retry.
+		# radius_desk matches on the "Amount mismatch" prefix to alert operators.
 		frappe.db.set_value(
 			"Integration Request",
 			ir_name,
-			{"status": "Failed", "error": f"Amount mismatch: {mismatch}"},
+			{"status": "Failed", "output": output, "error": f"Amount mismatch: {mismatch}"},
 			update_modified=True,
 		)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- release the row lock before logging
@@ -492,7 +508,7 @@ def settle_from_status(ir_name, settings, reference_number, result):
 	frappe.db.set_value(
 		"Integration Request",
 		ir_name,
-		{"status": "Completed", "data": json.dumps(ir_data)},
+		{"status": "Completed", "data": json.dumps(ir_data), "output": output},
 		update_modified=True,
 	)
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit -- the payment is recorded before fulfilment runs
@@ -548,6 +564,35 @@ def _create_payment_entry(payment_request, data, reference_number):
 		frappe.log_error(frappe.get_traceback(), "PesePay Payment Request update failed")
 
 
+# Requests checked per scheduler run, and how many of those slots go to the
+# newest requests. The rest go to whichever were checked longest ago.
+POLL_BATCH = 10
+POLL_NEWEST = 5
+
+
+def _requests_to_poll(cutoff):
+	"""Queued requests for this run. A customer who just paid is waiting, so the
+	newest go first; the remaining slots rotate through the backlog (``modified``
+	is bumped on every check) so old requests are never starved."""
+
+	def queued(order_by, limit, exclude=()):
+		filters = {
+			"integration_request_service": "Pesepay",
+			"status": "Queued",
+			"creation": ("<", cutoff.strftime("%Y-%m-%d %H:%M:%S")),
+			# Never sent to Pesepay (e.g. an unopened redirect link): nothing to check.
+			"data": ("like", '%"reference_number"%'),
+		}
+		if exclude:
+			filters["name"] = ("not in", exclude)
+		return frappe.get_all(
+			"Integration Request", filters=filters, fields=["name", "data"], order_by=order_by, limit=limit
+		)
+
+	newest = queued("creation desc", POLL_NEWEST)
+	return newest + queued("modified asc", POLL_BATCH - len(newest), [ir.name for ir in newest])
+
+
 def poll_pending_payments():
 	"""Scheduler: poll PesePay for Integration Requests in 'Queued' > 60s.
 
@@ -559,21 +604,22 @@ def poll_pending_payments():
 
 	try:
 		cutoff = frappe.utils.now_datetime() - timedelta(seconds=60)
-		pending = frappe.get_all(
-			"Integration Request",
-			filters={
-				"integration_request_service": "Pesepay",
-				"status": "Queued",
-				"creation": ("<", cutoff.strftime("%Y-%m-%d %H:%M:%S")),
-			},
-			fields=["name", "data"],
-			limit=10,
-		)
+		pending = _requests_to_poll(cutoff)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "PesePay Scheduler Query")
 		return
 
 	for ir in pending:
+		try:
+			# Before anything can skip or fail, so one bad request can't hold its slot.
+			frappe.db.set_value(
+				"Integration Request", ir.name, "modified", frappe.utils.now(), update_modified=False
+			)
+			frappe.db.commit()  # nosemgrep: frappe-manual-commit -- don't hold the row lock during the HTTP call
+		except (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
+			frappe.db.rollback()  # another request is settling it right now
+			continue
+
 		try:
 			ir_data = json.loads(ir.data) if isinstance(ir.data, str) else ir.data or {}
 		except (json.JSONDecodeError, TypeError):

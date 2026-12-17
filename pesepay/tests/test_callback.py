@@ -122,7 +122,10 @@ class TestResultCallback(IntegrationTestCase):
 		self.assertEqual(outcome, "amount_mismatch")
 		fulfil.assert_not_called()
 		self.assertEqual(self._status_of(ir), "Failed")
-		self.assertIn("paid 1.00, expected 10.00", frappe.db.get_value("Integration Request", ir, "error"))
+		self.assertEqual(
+			frappe.db.get_value("Integration Request", ir, "error"),
+			"Amount mismatch: paid 1.00, expected 10.00",
+		)
 
 	def test_wrong_currency_is_not_fulfilled(self):
 		_, ref = self._request()
@@ -161,6 +164,83 @@ class TestResultCallback(IntegrationTestCase):
 			ps.poll_pending_payments()
 		fulfil.assert_not_called()
 		self.assertEqual(self._status_of(ir), "Failed")
+
+	def _ir(self, name):
+		return frappe.db.get_value("Integration Request", name, ["status", "output", "error"], as_dict=True)
+
+	def test_unpaid_response_and_reason_are_recorded(self):
+		ir, ref = self._request()
+		reply = {**_status(ref, "INSUFFICIENT_FUNDS"), "transactionStatusDescription": "Not enough money"}
+		with patch(CHECK, return_value=reply):
+			ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY)
+		row = self._ir(ir)
+		self.assertEqual(row.status, "Failed")
+		self.assertEqual(row.error, "INSUFFICIENT_FUNDS: Not enough money")
+		self.assertEqual(json.loads(row.output), reply)
+
+	def test_paid_response_is_recorded(self):
+		ir, ref = self._request()
+		with patch(CHECK, return_value=_status(ref)), patch(FULFIL):
+			ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY)
+		row = self._ir(ir)
+		self.assertEqual(json.loads(row.output), _status(ref))
+		self.assertFalse(row.error)
+
+	def test_mismatched_response_is_recorded(self):
+		ir, ref = self._request(amount="10.00")
+		with patch(CHECK, return_value=_status(ref, amount=1.0)):
+			ps.handle_callback(GATEWAY, {"referenceNumber": ref}, authorization=KEY)
+		self.assertEqual(json.loads(self._ir(ir).output)["amountDetails"]["amount"], 1.0)
+
+	def _age(self, ir, creation, modified):
+		frappe.db.set_value(
+			"Integration Request", ir, {"creation": creation, "modified": modified}, update_modified=False
+		)
+		frappe.db.commit()
+
+	def test_poller_rotates_through_the_backlog(self):
+		"""Requests stuck in flight must not stop older ones from being checked."""
+		refs = []
+		for i in range(4):
+			ir, ref = self._request()
+			# Older than any leftover row, so these are the backlog's head.
+			self._age(ir, f"2000-01-01 00:0{i}:00", f"2000-01-01 00:0{i}:00")
+			refs.append(ref)
+		self._age(self._request()[0], frappe.utils.add_to_date(None, seconds=-61), frappe.utils.now())
+		checked = []
+
+		def check(_self, ref):
+			checked.append(ref)
+			return _status(ref, "PENDING")
+
+		with (
+			patch(CHECK, autospec=True, side_effect=check),
+			patch.object(ps, "POLL_BATCH", 3),
+			patch.object(ps, "POLL_NEWEST", 1),
+		):
+			ps.poll_pending_payments()
+			ps.poll_pending_payments()
+		self.assertEqual([ref for ref in checked if ref in refs], refs)
+
+	def test_poller_always_checks_the_newest(self):
+		old, old_ref = self._request()
+		self._age(old, "2000-01-01 00:00:00", "2000-01-01 00:00:00")
+		new, new_ref = self._request()
+		self._age(new, frappe.utils.add_to_date(None, seconds=-61), frappe.utils.now())
+		with (
+			patch(CHECK, side_effect=lambda ref: _status(ref, "PENDING")) as check,
+			patch.object(ps, "POLL_BATCH", 2),
+			patch.object(ps, "POLL_NEWEST", 1),
+		):
+			ps.poll_pending_payments()
+		self.assertEqual([c.args[0] for c in check.call_args_list], [new_ref, old_ref])
+
+	def test_unsent_request_does_not_take_a_slot(self):
+		ir, _ = self._request()
+		frappe.db.set_value("Integration Request", ir, "data", json.dumps({"payment_gateway": GATEWAY}))
+		self._age(ir, "1999-01-01 00:00:00", "1999-01-01 00:00:00")
+		cutoff = frappe.utils.now_datetime()
+		self.assertNotIn(ir, [r.name for r in ps._requests_to_poll(cutoff)])
 
 
 class TestCallbackUrl(IntegrationTestCase):

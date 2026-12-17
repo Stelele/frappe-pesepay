@@ -132,7 +132,7 @@ The webhook:
 1. Resolves the gateway settings from the `Payment Gateway` record
 2. Decrypts the payload using the PesePayConnector (integration_key + encryption_key)
 3. Matches the **referenceNumber** (from the decrypted payload, falling back to the `reference` request arg) against the `reference_number` stored on existing Integration Requests
-4. Updates the Integration Request status to **Completed** (if SUCCESS) or **Failed**
+4. Updates the Integration Request status to **Completed** (if SUCCESS) or **Failed**, with Pesepay's response in **Output** and the reason for a failure in **Error**
 5. If payment is successful, calls `_process_payment_success()` which:
    - Runs `on_payment_authorized` on the reference doctype (if it exists)
    - If the reference doctype is **Payment Request** and ERPNext is installed, creates a Payment Entry
@@ -147,7 +147,7 @@ The webhook:
 #### Scheduler
 
 - **`pesepay.pesepay.doctype.pesepay_settings.pesepay_settings.poll_pending_payments`** (full path) is registered under `scheduler_events.all` in `hooks.py` — runs every scheduler tick (240 s by default, configurable via `scheduler_tick_interval` in `common_site_config.json`), not every minute.
-- Polls Integration Requests in **Queued** status older than 60 seconds, up to **10 per run**.
+- Polls Integration Requests in **Queued** status older than 60 seconds, up to **10 per run**: the 5 newest, then whichever were checked longest ago.
 - Calls `connector.check_payment_status()` to check status (reference-number lookup only; the `poll_url` is ignored by the scheduler).
 - On **SUCCESS**: marks IR as **Completed** and calls `_process_payment_success()`.
 - On **FAILED**: marks IR as **Failed**.

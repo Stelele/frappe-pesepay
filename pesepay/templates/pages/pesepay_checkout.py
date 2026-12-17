@@ -209,9 +209,14 @@ def make_seamless_payment(
 			"next_step": CODE_METHODS.get(payment_method),
 			**(code_method_details(result) if payment_method in CODE_METHODS else {}),
 		}
-	except Exception:
+	except Exception as exc:
 		frappe.log_error(frappe.get_traceback(), "PesePay Seamless Payment")
-		frappe.db.set_value("Integration Request", ir.name, "status", "Failed", update_modified=True)
+		frappe.db.set_value(
+			"Integration Request",
+			ir.name,
+			{"status": "Failed", "error": f"Could not start the payment: {exc}"},
+			update_modified=True,
+		)
 		frappe.db.commit()
 		frappe.response["message"] = {
 			"success": False,
